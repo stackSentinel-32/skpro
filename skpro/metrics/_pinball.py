@@ -98,12 +98,82 @@ class PinballLoss(BaseProbaMetric):
         "lower_is_better": True,
     }
 
-    def __init__(self, multioutput="uniform_average", score_average=True, alpha=None):
+    def __init__(
+        self,
+        multioutput="uniform_average",
+        score_average=True,
+        alpha=None,
+        multilevel="uniform_average_time",
+    ):
         self.score_average = score_average
         self.alpha = alpha
+        self.multilevel = multilevel
         self._alpha = self._check_alpha(alpha)
         self.metric_args = {"alpha": self._alpha}
         super().__init__(multioutput=multioutput, score_average=score_average)
+
+    def evaluate(self, y_true, y_pred, **kwargs):
+        """Evaluate pinball loss with optional hierarchical averaging."""
+        valid_modes = (
+            "uniform_average_time",
+            "uniform_average",
+            "raw_values",
+        )
+
+        if self.multilevel not in valid_modes:
+            raise ValueError(
+                f"Invalid multilevel={self.multilevel!r}. "
+                f"Expected one of {valid_modes}."
+            )
+
+        if self.multilevel == "uniform_average_time":
+            return super().evaluate(y_true, y_pred, **kwargs)
+
+        index = getattr(y_true, "index", None)
+
+        if not isinstance(index, pd.MultiIndex):
+            return super().evaluate(y_true, y_pred, **kwargs)
+
+        if not index.equals(y_pred.index):
+            raise ValueError("Hierarchical averaging requires matching row indices.")
+
+        group_levels = list(range(index.nlevels - 1))
+
+        groups = y_true.groupby(
+            level=group_levels,
+            sort=False,
+            observed=True,
+            dropna=False,
+        )
+
+        positions_by_group = sorted(groups.indices.values(), key=lambda pos: pos[0])
+
+        if not positions_by_group:
+            raise ValueError("Cannot evaluate empty hierarchical data.")
+
+        scores = []
+
+        for positions in positions_by_group:
+            score = super().evaluate(
+                y_true.iloc[positions],
+                y_pred.iloc[positions],
+                **kwargs,
+            )
+            scores.append(score)
+
+        group_index = index.droplevel(-1).take(
+            [positions[0] for positions in positions_by_group]
+        )
+
+        if isinstance(scores[0], pd.Series):
+            grouped = pd.DataFrame(scores, index=group_index)
+        else:
+            grouped = pd.Series(scores, index=group_index)
+
+        if self.multilevel == "raw_values":
+            return grouped
+
+        return grouped.mean(axis=0)
 
     def _evaluate_by_index(self, y_true, y_pred, **kwargs):
         """Logic for finding the metric evaluated at each index.
